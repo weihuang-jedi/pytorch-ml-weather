@@ -1,0 +1,2 @@
+batch_size: 32
+num_features: 2  # e.g., Temperature and Humidity

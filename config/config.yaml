@@ -1,0 +1,8 @@
+defaults:
+  - data: simple_weather
+  - model: linear
+  - _self_
+
+# Hardware settings
+epochs: 5
+accelerator: "auto"

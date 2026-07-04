@@ -1,0 +1,287 @@
+To understand how Anemoi works under the hood, it helps to strip away the complex meteorological graphs and build a **bare-bones example** of PyTorch and PyTorch Lightning first.
+
+Think of this as a "Hello World" for weather forecasting. We will build a simple model that takes today's temperature and humidity, and predicts tomorrow's temperature and humidity using a basic linear layer.
+
+---
+
+## 1. The Pure PyTorch Way (The Foundations)
+
+In pure PyTorch, you are responsible for everything: managing the data loops, moving tensors to the GPU, calculating the loss, and updating the weights.
+
+Here is how you define a basic neural network layer and a training loop:
+
+```python
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import TensorDataset, DataLoader
+
+# 1. Create Mock Weather Data (1000 days of [Temperature, Humidity])
+# Input (X) is today's weather, Target (Y) is tomorrow's weather
+X = torch.randn(1000, 2) 
+Y = X * 0.8 + 0.1  # Simulate some basic relationship
+
+dataset = TensorDataset(X, Y)
+dataloader = DataLoader(dataset, batch_size=32, shuffle=True)
+
+# 2. Define a Simple PyTorch Model
+class SimpleWeatherModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(2, 2) # 2 inputs in, 2 outputs out
+
+    def forward(self, x):
+        return self.linear(x)
+
+# 3. Manual Training Loop
+model = SimpleWeatherModel().to("cuda" if torch.cuda.is_available() else "cpu")
+optimizer = optim.Adam(model.parameters(), lr=0.01)
+criterion = nn.MSELoss()
+
+for epoch in range(5):  # Train for 5 epochs
+    for batch_x, batch_y in dataloader:
+        # Move data to GPU manually
+        batch_x = batch_x.to(model.linear.weight.device)
+        batch_y = batch_y.to(model.linear.weight.device)
+        
+        # Forward pass
+        predictions = model(batch_x)
+        loss = criterion(predictions, batch_y)
+        
+        # Backward pass
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        
+    print(f"Epoch {epoch} complete. Loss: {loss.item():.4f}")
+
+```
+
+### The Problem with Pure PyTorch for Weather Models:
+
+While this works fine for a simple toy example, global weather datasets are *huge* (terabytes of ERA5 data). If you want to scale this code to run across 4 GPUs, or mix precision (FP16/BF16) to save memory, you have to write hundreds of lines of complex boilerplate code.
+
+---
+
+## 2. The PyTorch Lightning Way (The Scalable Way)
+
+PyTorch Lightning organizes your pure PyTorch code. It separates the **network architecture** from the **hardware engineering**.
+
+Here is that exact same model rewritten in Lightning:
+
+```python
+import lightning as L
+import torch
+import torch.nn as nn
+from torch.utils.data import TensorDataset, DataLoader
+
+# 1. Define the System (Model + Optimization Logic)
+class LightningWeatherModel(L.LightningModule):
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(2, 2)  # Pure PyTorch Layer
+        self.criterion = nn.MSELoss()  # Pure PyTorch Loss
+
+    def forward(self, x):
+        return self.linear(x)
+
+    # Lightning automatically handles the loop, gradients, and device placement
+    def training_step(self, batch, batch_idx):
+        x, y = batch
+        predictions = self(x)
+        loss = self.criterion(predictions, y)
+        
+        # Automatically logs to TensorBoard
+        self.log("train_loss", loss) 
+        return loss
+
+    def configure_optimizers(self):
+        return torch.optim.Adam(self.parameters(), lr=0.01)
+
+# 2. Prepare Data
+X = torch.randn(1000, 2)
+Y = X * 0.8 + 0.1
+dataloader = DataLoader(TensorDataset(X, Y), batch_size=32)
+
+# 3. Train Scalably using the Trainer
+model = LightningWeatherModel()
+
+# The Trainer abstracts away hardware. 
+trainer = L.Trainer(
+    max_epochs=5,
+    accelerator="auto",       # Automatically finds CPU, GPU, or Apple Silicon
+    devices="auto",           # Uses all available GPUs
+    precision="16-mixed"      # Toggles Mixed Precision training to save GPU VRAM
+)
+
+trainer.fit(model, dataloader)
+
+```
+
+---
+
+## 3. How Anemoi Uses This Structure
+
+Anemoi uses this exact PyTorch Lightning philosophy, just scaled up significantly:
+
+* **Instead of `nn.Linear(2, 2)`:** Anemoi swaps in specialized PyTorch Graph Neural Networks (`anemoi-models`) that take global spherical meshes as inputs.
+* **Instead of a simple `TensorDataset`:** Anemoi swaps in `anemoi-datasets` which streams physical Zarr data directly from disk to your GPU memory.
+* **Instead of hardcoding `max_epochs=5` or `lr=0.01`:** Anemoi uses **Hydra** to read these configurations out of a YAML file.
+
+By utilizing Lightning, when ECMWF engineers want to move from training a small test model on one machine to training the full AIFS model across hundreds of multi-GPU supercomputer nodes, they don't change the model code at all—they just alter a single configuration line in the Lightning `Trainer`.
+
+Would you like to see how to add Hydra into this mix next, so you can see how configuration files dynamically change these PyTorch variables?
+
+
+
+Let's add **Hydra** to the mix.
+
+By combining Hydra with PyTorch Lightning, we arrive at the exact architectural foundation of Anemoi. This setup allows you to change your data inputs, model hyperparameters, or hardware settings entirely through configuration files, without modifying a single line of your Python training scripts.
+
+---
+
+## 1. Step 1: Create Your Configuration Files (The Hydra Way)
+
+Instead of hardcoding paths or hyperparameters in Python, we create structured YAML files. Create a directory called `config`, and inside it, create three files:
+
+### `config/data/simple_weather.yaml`
+
+This defines our dataset characteristics.
+
+```yaml
+batch_size: 32
+num_features: 2  # e.g., Temperature and Humidity
+
+```
+
+### `config/model/linear.yaml`
+
+This defines our model architecture and optimizer settings.
+
+```yaml
+lr: 0.01
+hidden_dim: 2
+
+```
+
+### `config/config.yaml` (The Main Hub)
+
+This ties everything together using Hydra's `defaults` system.
+
+```yaml
+defaults:
+  - data: simple_weather
+  - model: linear
+  - _self_
+
+# Hardware settings
+epochs: 5
+accelerator: "auto"
+
+```
+
+---
+
+## 2. Step 2: The Unified Python Script
+
+Now, we write a Python script that uses Hydra's `@hydra.main` decorator. This decorator automatically parses the YAML files and passes them into our script as a structured configuration object (`cfg`).
+
+```python
+import hydra
+from omegaconf import DictConfig
+import lightning as L
+import torch
+import torch.nn as nn
+from torch.utils.data import TensorDataset, DataLoader
+
+# 1. Define the PyTorch Lightning System using Hydra configs
+class HydraWeatherModel(L.LightningModule):
+    def __init__(self, model_cfg: DictConfig, data_cfg: DictConfig):
+        super().__init__()
+        self.save_hyperparameters() # Saves config mapping for reproducibility
+        self.model_cfg = model_cfg
+        
+        # Use config values instead of hardcoded numbers
+        self.linear = nn.Linear(data_cfg.num_features, model_cfg.hidden_dim)
+        self.criterion = nn.MSELoss()
+
+    def forward(self, x):
+        return self.linear(x)
+
+    def training_step(self, batch, batch_idx):
+        x, y = batch
+        predictions = self(x)
+        loss = self.criterion(predictions, y)
+        self.log("train_loss", loss)
+        return loss
+
+    def configure_optimizers(self):
+        return torch.optim.Adam(self.parameters(), lr=self.model_cfg.lr)
+
+
+# 2. The Main Entry Point managed by Hydra
+@hydra.main(version_base=None, config_path="config", config_name="config")
+def train(cfg: DictConfig):
+    # Print the loaded configuration so we can verify it
+    print("-" * 40)
+    print("LOADED CONFIGURATION:")
+    print(f"Data features: {cfg.data.num_features}")
+    print(f"Learning Rate: {cfg.model.lr}")
+    print(f"Max Epochs:    {cfg.epochs}")
+    print("-" * 40)
+
+    # Generate mock weather data using config specs
+    X = torch.randn(1000, cfg.data.num_features)
+    Y = X * 0.8 + 0.1
+    dataloader = DataLoader(TensorDataset(X, Y), batch_size=cfg.data.batch_size)
+
+    # Initialize model and trainer using config settings
+    model = HydraWeatherModel(model_cfg=cfg.model, data_cfg=cfg.data)
+    
+    trainer = L.Trainer(
+        max_epochs=cfg.epochs,
+        accelerator=cfg.accelerator,
+        devices="auto"
+    )
+
+    # Start training
+    trainer.fit(model, dataloader)
+
+if __name__ == "__main__":
+    train()
+
+```
+
+---
+
+## 3. How this mirrors Anemoi in production
+
+Now that your script is dynamic, you can run experiments entirely from your command line without touching your Python code. This is exactly how ECMWF engineers train models via Anemoi:
+
+* **Run the default setup:**
+```bash
+python train.py
+
+```
+
+
+* **Override the learning rate and epochs on the fly:**
+```bash
+python train.py model.lr=0.005 epochs=10
+
+```
+
+
+* **Swap out the whole model architecture:**
+If you write a new configuration file called `config/model/gnn.yaml`, you can tell Hydra to swap it in immediately:
+```bash
+python train.py model=gnn
+
+```
+
+
+
+In Anemoi, instead of swapping `linear.yaml` for `gnn.yaml`, you are swapping a small toy graph configuration for the full, complex **AIFS icosahedral grid processor** config.
+
+Now that you have seen Hydra, PyTorch, and PyTorch Lightning working together in a basic sandbox, we are ready to look at how Anemoi specifically manages weather datasets. Would you like to see how Anemoi's **Data Recipes** structure physical weather variables like ERA5 data into this workflow?
+
